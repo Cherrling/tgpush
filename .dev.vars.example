@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development. Never commit real values.
+TG_BOT_TOKEN=123456:replace-with-your-real-token
+TG_WEBHOOK_SECRET=replace-with-a-webhook-secret
+INVITE_CODE=replace-with-an-invite-code

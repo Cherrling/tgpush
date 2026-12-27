@@ -1,0 +1,141 @@
+import { vi } from "vitest";
+
+import worker from "../src/index";
+import type { Env } from "../src/types";
+
+export class MemoryKV {
+  readonly values = new Map<string, string>();
+
+  async get(key: string): Promise<string | null> {
+    return this.values.get(key) ?? null;
+  }
+
+  async put(key: string, value: string): Promise<void> {
+    this.values.set(key, value);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.values.delete(key);
+  }
+
+  clear(): void {
+    this.values.clear();
+  }
+}
+
+export interface TestContext {
+  env: Env;
+  kv: MemoryKV;
+}
+
+export function createTestContext(options: {
+  botToken?: string;
+  inviteCode?: string;
+  webhookSecret?: string;
+} = {}): TestContext {
+  const kv = new MemoryKV();
+  const env: Env = {
+    TG_KV: kv as unknown as KVNamespace,
+    TG_BOT_TOKEN: options.botToken ?? "TEST_BOT_TOKEN",
+  };
+  if (options.inviteCode !== undefined) {
+    env.INVITE_CODE = options.inviteCode;
+  }
+  if (options.webhookSecret !== undefined) {
+    env.TG_WEBHOOK_SECRET = options.webhookSecret;
+  }
+  return { env, kv };
+}
+
+export async function dispatch(request: Request, env: Env): Promise<Response> {
+  return worker.fetch(request, env);
+}
+
+export interface TelegramRequest {
+  url: string;
+  payload: Record<string, unknown>;
+}
+
+export function telegramOkResponse(messageId = 1): Response {
+  return new Response(
+    JSON.stringify({ ok: true, result: { message_id: messageId } }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
+export function telegramErrorResponse(
+  status = 400,
+  description = "Bad Request: can't parse entities",
+): Response {
+  return new Response(
+    JSON.stringify({
+      ok: false,
+      error_code: status,
+      description,
+    }),
+    { status, headers: { "content-type": "application/json" } },
+  );
+}
+
+export function mockTelegram(
+  responder: (
+    payload: Record<string, unknown>,
+    callIndex: number,
+  ) => Response | Promise<Response> = () => telegramOkResponse(),
+): TelegramRequest[] {
+  const calls: TelegramRequest[] = [];
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const payload = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      calls.push({ url, payload });
+      return responder(payload, calls.length - 1);
+    }),
+  );
+
+  return calls;
+}
+
+export function webhookRequest(
+  update: Record<string, unknown>,
+  secret?: string,
+): Request {
+  const headers = new Headers({ "content-type": "application/json" });
+  if (secret !== undefined) {
+    headers.set("x-telegram-bot-api-secret-token", secret);
+  }
+  return new Request("https://push.example/webhook", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(update),
+  });
+}
+
+export function commandUpdate(
+  chatId: number,
+  text: string,
+  chatType = "private",
+): Record<string, unknown> {
+  return {
+    update_id: 1,
+    message: {
+      message_id: 1,
+      chat: { id: chatId, type: chatType },
+      text,
+    },
+  };
+}
+
+export async function seedToken(
+  kv: MemoryKV,
+  token: string,
+  chatId: string,
+): Promise<void> {
+  kv.values.set(`token:${token}`, chatId);
+  kv.values.set(`chat:${chatId}`, token);
+}

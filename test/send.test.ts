@@ -1,0 +1,286 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { CHUNK_LIMIT, TRUNCATION_NOTICE } from "../src/messages";
+import {
+  createTestContext,
+  dispatch,
+  mockTelegram,
+  seedToken,
+  telegramErrorResponse,
+  telegramOkResponse,
+} from "./helpers";
+
+const TOKEN = "0123456789abcdef0123456789abcdef";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+async function seededContext() {
+  const context = createTestContext();
+  await seedToken(context.kv, TOKEN, "424242");
+  return context;
+}
+
+describe("message push API", () => {
+  it("delivers a text/plain POST body verbatim", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+    const body = "first line\nsecond line  ";
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body,
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      chunks: 1,
+      truncated: false,
+      format_fallbacks: 0,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.payload).toEqual({
+      chat_id: "424242",
+      text: body,
+    });
+  });
+
+  it("treats a POST body without Content-Type as UTF-8 plain text", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+    const request = new Request(`https://push.example/send/${TOKEN}`, {
+      method: "POST",
+      body: new TextEncoder().encode("无 Content-Type 的中文消息"),
+    });
+    request.headers.delete("content-type");
+
+    const response = await dispatch(request, env);
+
+    expect(response.status).toBe(200);
+    expect(request.headers.get("content-type")).toBeNull();
+    expect(calls[0]?.payload).toEqual({
+      chat_id: "424242",
+      text: "无 Content-Type 的中文消息",
+    });
+  });
+
+  it("delivers JSON with a bold title, parse mode, and notification option", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({
+          title: "A&B",
+          text: "<strong>done</strong>",
+          parse_mode: "HTML",
+          disable_notification: true,
+        }),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(calls[0]?.payload).toEqual({
+      chat_id: "424242",
+      text: "<b>A&amp;B</b>\n\n<strong>done</strong>",
+      parse_mode: "HTML",
+      disable_notification: true,
+    });
+  });
+
+  it("makes a title obvious without parse_mode while keeping the body literal", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: "Deploy", text: "1 < 2 & 3 > 2" }),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(calls[0]?.payload).toEqual({
+      chat_id: "424242",
+      text: "<b>Deploy</b>\n\n1 &lt; 2 &amp; 3 &gt; 2",
+      parse_mode: "HTML",
+    });
+  });
+
+  it("supports GET query parameters and POST /send with a Bearer token", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const getResponse = await dispatch(
+      new Request(
+        `https://push.example/send/${TOKEN}?title=Status&text=All%20green`,
+      ),
+      env,
+    );
+    expect(getResponse.status).toBe(200);
+    expect(calls[0]?.payload).toEqual({
+      chat_id: "424242",
+      text: "<b>Status</b>\n\nAll green",
+      parse_mode: "HTML",
+    });
+
+    const bearerResponse = await dispatch(
+      new Request("https://push.example/send", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "text/plain",
+        },
+        body: "Bearer push",
+      }),
+      env,
+    );
+    expect(bearerResponse.status).toBe(200);
+    expect(calls[1]?.payload).toEqual({
+      chat_id: "424242",
+      text: "Bearer push",
+    });
+  });
+
+  it("rejects an unknown token before calling Telegram", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request("https://push.example/send/not-a-real-token", {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "hello",
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get("www-authenticate")).toBe("Bearer");
+    expect(await response.json()).toMatchObject({ ok: false });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("splits long messages into at most three 4000-character chunks", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+    const longText = "a".repeat(CHUNK_LIMIT * 2 + 7);
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: longText,
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      chunks: 3,
+      truncated: false,
+    });
+    expect(calls.map((call) => String(call.payload.text).length)).toEqual([
+      CHUNK_LIMIT,
+      CHUNK_LIMIT,
+      7,
+    ]);
+    expect(calls.map((call) => call.payload.text).join("")).toBe(longText);
+  });
+
+  it("truncates content beyond three chunks and appends an explicit notice", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "x".repeat(13000),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      chunks: 3,
+      truncated: true,
+    });
+    expect(calls).toHaveLength(3);
+    const thirdChunk = String(calls[2]?.payload.text);
+    expect(thirdChunk.endsWith(TRUNCATION_NOTICE)).toBe(true);
+    expect(calls.map((call) => [...String(call.payload.text)].length)).toEqual([
+      CHUNK_LIMIT,
+      CHUNK_LIMIT,
+      CHUNK_LIMIT,
+    ]);
+  });
+
+  it("retries once as plain text when Telegram rejects parse_mode with HTTP 400", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram((payload) => {
+      if (payload.parse_mode !== undefined) {
+        return telegramErrorResponse(400, "Bad Request: can't parse entities");
+      }
+      return telegramOkResponse();
+    });
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Alert * raw",
+          text: "body _ text",
+          parse_mode: "MarkdownV2",
+          disable_notification: true,
+        }),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      chunks: 1,
+      format_fallbacks: 1,
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.payload).toMatchObject({
+      text: "*Alert \\* raw*\n\nbody _ text",
+      parse_mode: "MarkdownV2",
+      disable_notification: true,
+    });
+    expect(calls[1]?.payload).toEqual({
+      chat_id: "424242",
+      text: "Alert * raw\n\nbody _ text",
+      disable_notification: true,
+    });
+    expect(calls[1]?.payload.parse_mode).toBeUndefined();
+  });
+});
+
+describe("health endpoint", () => {
+  it("returns HTTP 200", async () => {
+    const { env } = createTestContext();
+    const response = await dispatch(
+      new Request("https://push.example/health"),
+      env,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, service: "tgpush" });
+  });
+});
