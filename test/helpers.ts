@@ -26,6 +26,24 @@ export class MemoryKV {
 export interface TestContext {
   env: Env;
   kv: MemoryKV;
+  rateLimiter: MemoryRateLimiter;
+}
+
+export class MemoryRateLimiter {
+  readonly calls: RateLimitOptions[] = [];
+  readonly counts = new Map<string, number>();
+  limitValue = 30;
+
+  async limit(options: RateLimitOptions): Promise<RateLimitOutcome> {
+    this.calls.push(options);
+    const delta = options.delta ?? 1;
+    const current = this.counts.get(options.key) ?? 0;
+    if (current < this.limitValue) {
+      this.counts.set(options.key, current + delta);
+      return { success: true };
+    }
+    return { success: false };
+  }
 }
 
 export function createTestContext(options: {
@@ -34,8 +52,10 @@ export function createTestContext(options: {
   webhookSecret?: string;
 } = {}): TestContext {
   const kv = new MemoryKV();
+  const rateLimiter = new MemoryRateLimiter();
   const env: Env = {
     TG_KV: kv as unknown as KVNamespace,
+    RATE_LIMITER: rateLimiter as unknown as RateLimit,
     TG_BOT_TOKEN: options.botToken ?? "TEST_BOT_TOKEN",
   };
   if (options.inviteCode !== undefined) {
@@ -44,7 +64,7 @@ export function createTestContext(options: {
   if (options.webhookSecret !== undefined) {
     env.TG_WEBHOOK_SECRET = options.webhookSecret;
   }
-  return { env, kv };
+  return { env, kv, rateLimiter };
 }
 
 export async function dispatch(request: Request, env: Env): Promise<Response> {

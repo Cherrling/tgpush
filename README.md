@@ -2,7 +2,7 @@
 
 一个运行在 Cloudflare Workers 上的多用户 Telegram 推送服务。每个私聊或群聊通过 Bot 命令获得独立的随机 Token，外部 Agent、CI 或 Shell 脚本只需调用自己的推送 URL，就能向对应会话发送通知。
 
-项目只使用 TypeScript、Cloudflare Workers 标准 API 和 Cloudflare KV；运行时没有第三方依赖。
+项目只使用 TypeScript、Cloudflare Workers 标准 API（Cloudflare KV 与原生 Rate Limiting binding）；运行时没有第三方依赖。
 
 ## 功能与路由
 
@@ -19,6 +19,8 @@ KV 中维护两组映射：
 - `chat:<chat_id>` → `<token>`
 
 Token 使用 Web Crypto 生成，是 16 字节随机数的 32 位小写十六进制字符串。
+
+通过鉴权的 `/send` 请求会按 Token 分别限流：默认每个 Token 每 60 秒最多调用 30 次。第 31 次请求返回 HTTP `429`、`Retry-After: 60` 和 `retry_after` 字段，不会继续调用 Telegram。
 
 ## 本地开发与测试
 
@@ -69,7 +71,7 @@ npm test
 npm run typecheck
 ```
 
-测试使用内存 KV 和模拟的 Telegram API，不会访问真实网络。覆盖绑定、邀请码、重置、纯文本与 JSON 推送、Bearer 鉴权、无效 Token、超长消息分段与截断、格式解析失败降级、Webhook Secret 和健康检查。
+测试使用内存 KV、内存限流器和模拟的 Telegram API，不会访问真实网络。覆盖绑定、邀请码、重置、纯文本与 JSON 推送、Bearer 鉴权、无效 Token、每 Token 每分钟 30 次限流、超长消息分段与截断、格式解析失败降级、Webhook Secret 和健康检查。
 
 监听模式：
 
@@ -110,7 +112,20 @@ npx wrangler kv namespace create TG_KV --preview
 preview_id = "实际的 preview namespace id"
 ```
 
-### 3. 设置 Secrets
+### 3. 配置 Rate Limiting binding
+
+Cloudflare 的 Rate Limiting binding 不需要提前创建外部资源，[wrangler.toml](./wrangler.toml) 已包含：
+
+```toml
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+```
+
+`limit` 是每个 key（这里使用推送 Token）在每个周期内允许的请求数，`period` 只支持 10 或 60 秒。默认值是每 Token 每分钟 30 次。`namespace_id` 必须是账号内唯一正整数；如果其他 Worker 已使用 `1001`，请为这个 binding 换一个未使用的值。
+
+### 4. 设置 Secrets
 
 不要把 Bot Token、Webhook Secret 或邀请码写进 `wrangler.toml`。使用 Wrangler 的交互式输入写入 Cloudflare Secrets：
 
@@ -129,7 +144,7 @@ openssl rand -hex 16   # 可用于 INVITE_CODE
 
 Telegram 要求 `secret_token` 只能包含 `A-Z`、`a-z`、`0-9`、`_` 和 `-`，十六进制值符合要求。不需要邀请制时不要设置 `INVITE_CODE`；不需要 Secret 头校验时不要设置 `TG_WEBHOOK_SECRET`，但不建议在公网部署中关闭该校验。
 
-### 4. 检查并部署
+### 5. 检查并部署
 
 ```bash
 npm run typecheck
@@ -303,10 +318,15 @@ cat application.log | curl -fsS -X POST "$TG_BASE_URL/send" \
 
 - `400`：JSON/查询参数非法，或消息正文为空
 - `401`：推送 Token 缺失或不存在
+- `429`：当前 Token 已达到每分钟 30 次限额；响应头包含 `Retry-After: 60`
 - `405`：路由不支持该 HTTP 方法
 - `415`：POST 使用了 `text/plain`、`application/json` 之外的内容类型
 - `500`：`/send` 被调用时 Worker 没有配置 `TG_BOT_TOKEN`；Webhook 命令仍会返回 `200` 避免 Telegram 重复投递，并把回复失败写入 Worker 日志
 - `502`：Telegram Bot API 拒绝了消息，响应包含失败的 `chunk` 和已发送的 `chunks_sent`
+
+限流按通过鉴权的 Token 独立计数，无效 Token 的 `401` 请求不会消耗任何额度。额度在读取消息正文之前扣除，因此携带有效 Token 的空消息、错误参数或随后 Telegram 拒绝的请求也会计入每分钟 30 次。`/webhook` 命令不占用推送额度。
+
+Cloudflare Rate Limiting API 是最终一致的反滥用限流器，计数在运行实例间异步同步；极端并发突发或跨地域访问时，短暂超过 30 次属于平台的设计边界。
 
 Telegram 单条消息上限是 4096 字符。Worker 按 Unicode 码点把标题、分隔空行和正文合在一起，以每条最多 4000 字符连续发送，最多发送 3 条。总长度超过 12000 字符时，保留能容纳截断提示的前缀，并在第三条末尾追加 `…（内容过长，已截断）`；成功响应中的 `truncated` 为 `true`。
 
@@ -321,12 +341,13 @@ src/
 │   ├── webhook.ts        # Telegram 命令处理
 │   └── send.ts           # 参数解析、鉴权、发送与降级
 ├── kv.ts                 # Token 生成与 KV 双向映射
+├── rate-limit.ts         # 每 Token 限流封装与默认参数
 ├── telegram.ts           # Telegram Bot API 客户端
 ├── messages.ts           # 标题格式化、分段与截断
 ├── http.ts               # JSON 响应辅助函数
 └── types.ts              # Env 与消息类型
 test/
-├── helpers.ts            # 内存 KV 与 Telegram mock
+├── helpers.ts            # 内存 KV、内存限流器与 Telegram mock
 ├── webhook.test.ts
 └── send.test.ts
 ```

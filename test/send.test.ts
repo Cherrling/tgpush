@@ -154,7 +154,7 @@ describe("message push API", () => {
   });
 
   it("rejects an unknown token before calling Telegram", async () => {
-    const { env } = await seededContext();
+    const { env, rateLimiter } = await seededContext();
     const calls = mockTelegram();
 
     const response = await dispatch(
@@ -170,6 +170,66 @@ describe("message push API", () => {
     expect(response.headers.get("www-authenticate")).toBe("Bearer");
     expect(await response.json()).toMatchObject({ ok: false });
     expect(calls).toHaveLength(0);
+    expect(rateLimiter.calls).toHaveLength(0);
+  });
+
+  it("allows 30 calls per token per minute and rejects the 31st with HTTP 429", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    for (let index = 0; index < 30; index += 1) {
+      const response = await dispatch(
+        new Request(`https://push.example/send/${TOKEN}`, {
+          method: "POST",
+          headers: { "content-type": "text/plain" },
+          body: `message ${index + 1}`,
+        }),
+        env,
+      );
+      expect(response.status).toBe(200);
+    }
+
+    const limited = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "message 31",
+      }),
+      env,
+    );
+
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("60");
+    expect(await limited.json()).toEqual({
+      ok: false,
+      error: "Rate limit exceeded: maximum 30 requests per minute per token",
+      retry_after: 60,
+      limit: 30,
+      period: 60,
+    });
+    expect(calls).toHaveLength(30);
+  });
+
+  it("keeps rate limit counters isolated by token", async () => {
+    const { env, kv, rateLimiter } = await seededContext();
+    const secondToken = "fedcba9876543210fedcba9876543210";
+    await seedToken(kv, secondToken, "99");
+    rateLimiter.counts.set(TOKEN, 30);
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${secondToken}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "separate counter",
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(200);
+    expect(calls[0]?.payload.chat_id).toBe("99");
+    expect(rateLimiter.counts.get(TOKEN)).toBe(30);
+    expect(rateLimiter.counts.get(secondToken)).toBe(1);
   });
 
   it("splits long messages into at most three 4000-character chunks", async () => {

@@ -1,6 +1,11 @@
 import { jsonResponse } from "../http";
 import { getChatForToken } from "../kv";
 import { prepareMessages } from "../messages";
+import {
+  consumeTokenRateLimit,
+  DEFAULT_RATE_LIMIT,
+  DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
+} from "../rate-limit";
 import { sendTelegramMessage } from "../telegram";
 import type { Env, MessageInput, ParseMode } from "../types";
 
@@ -158,6 +163,23 @@ export async function handleSend(
   const chatId = await getChatForToken(env.TG_KV, token);
   if (!chatId) {
     return unauthorized();
+  }
+
+  const rateLimit = await consumeTokenRateLimit(env.RATE_LIMITER, token);
+  if (!rateLimit.allowed) {
+    return jsonResponse(
+      {
+        ok: false,
+        error: `Rate limit exceeded: maximum ${DEFAULT_RATE_LIMIT} requests per minute per token`,
+        retry_after: DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
+        limit: DEFAULT_RATE_LIMIT,
+        period: DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
+      },
+      429,
+      {
+        "retry-after": String(DEFAULT_RATE_LIMIT_PERIOD_SECONDS),
+      },
+    );
   }
 
   let input: MessageInput | string;
