@@ -22,6 +22,8 @@ Token 使用 Web Crypto 生成，是 16 字节随机数的 32 位小写十六进
 
 通过鉴权的 `/send` 请求会按 Token 分别限流：默认每个 Token 每 60 秒最多调用 30 次。第 31 次请求返回 HTTP `429`、`Retry-After: 60` 和 `retry_after` 字段，不会继续调用 Telegram。
 
+所有 `/send` 请求在查 KV 前还受每 IP 限流：默认每个 IP 每 60 秒最多 120 次，超过返回 HTTP `429`。这层前置限制用于减少随机无效 Token 请求对 KV 读取额度的消耗。`/webhook` 命令按用户（缺失时按会话）独立限制为每 60 秒 30 条，超限返回 `200` 并忽略，不调用 Telegram。
+
 ## 本地开发与测试
 
 需要 Node.js 20 或更高版本。
@@ -31,15 +33,17 @@ npm install
 cp .dev.vars.example .dev.vars
 ```
 
-在 `.dev.vars` 中填入本地测试配置。`TG_BOT_TOKEN` 必须填写 BotFather 发给你的真实 Bot Token；不需要的功能应删除对应的一行：
+在 `.dev.vars` 中填入本地测试配置。`TG_BOT_TOKEN` 必须填写 BotFather 发给你的真实 Bot Token；不需要的可选功能应删除对应的一行（`TG_BOT_TOKEN` 与 `TG_WEBHOOK_SECRET` 必须保留）：
 
 ```dotenv
 TG_BOT_TOKEN=123456:replace-with-your-real-token
 TG_WEBHOOK_SECRET=replace-with-a-webhook-secret
 INVITE_CODE=replace-with-an-invite-code
+# 可选：用于 /command@BotUsername 命令后缀校验
+# TG_BOT_USERNAME=my_push_bot
 ```
 
-`.dev.vars` 已被 `.gitignore` 忽略，只用于本地开发，不会随 Worker 部署。未配置 `TG_WEBHOOK_SECRET` 时，Worker 不校验 Webhook 请求头；未配置 `INVITE_CODE` 时，任何人都能在自己的会话里执行 `/start`。
+`.dev.vars` 已被 `.gitignore` 忽略，只用于本地开发，不会随 Worker 部署。`TG_BOT_TOKEN` 和 `TG_WEBHOOK_SECRET` 必须配置；未配置 `TG_WEBHOOK_SECRET` 时 `/webhook` 返回 `500` 并拒绝处理。未配置 `INVITE_CODE` 时，任何人都能在自己的会话里执行 `/start`；要启用 `/command@BotUsername` 写法，需要配置 `TG_BOT_USERNAME`，未配置时会忽略带后缀的命令。
 
 启动本地 Worker：
 
@@ -71,7 +75,7 @@ npm test
 npm run typecheck
 ```
 
-测试使用内存 KV、内存限流器和模拟的 Telegram API，不会访问真实网络。覆盖绑定、邀请码、重置、纯文本与 JSON 推送、Bearer 鉴权、无效 Token、每 Token 每分钟 30 次限流、超长消息分段与截断、格式解析失败降级、Webhook Secret 和健康检查。
+测试使用内存 KV、内存限流器和模拟的 Telegram API，不会访问真实网络。覆盖绑定、邀请码与 `/reset` 授权边界、Webhook 必填 Secret、Webhook 命令限流、`/help` 不泄露 Token、`@BotUsername` 校验、请求体 128 KiB 上限、每 IP 前置限流、纯文本与 JSON 推送、Bearer 鉴权、无效 Token、每 Token 每分钟 30 次限流、超长消息分段与截断、格式解析失败降级和健康检查。
 
 监听模式：
 
@@ -121,9 +125,14 @@ Cloudflare 的 Rate Limiting binding 不需要提前创建外部资源，[wrangl
 name = "RATE_LIMITER"
 namespace_id = "1001"
 simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "REQUEST_RATE_LIMITER"
+namespace_id = "1002"
+simple = { limit = 120, period = 60 }
 ```
 
-`limit` 是每个 key（这里使用推送 Token）在每个周期内允许的请求数，`period` 只支持 10 或 60 秒。默认值是每 Token 每分钟 30 次。`namespace_id` 必须是账号内唯一正整数；如果其他 Worker 已使用 `1001`，请为这个 binding 换一个未使用的值。
+`limit` 是每个 key 在每个周期内允许的请求数，`period` 只支持 10 或 60 秒。`RATE_LIMITER` 默认每 60 秒允许 30 次，用于推送 Token 和 Webhook 命令（按用户/会话）；`REQUEST_RATE_LIMITER` 默认每 60 秒允许 120 次，用于 `/send` 查 KV 前的每 IP 前置限流。两个 `namespace_id` 必须是账号内唯一正整数；如果其他 Worker 已使用 `1001` 或 `1002`，请为对应 binding 换未使用的值。部署前确认当前 Cloudflare 套餐支持 Rate Limiting binding；不支持时需要改用其他限流方案。
 
 ### 4. 设置 Secrets
 
@@ -132,17 +141,18 @@ simple = { limit = 30, period = 60 }
 ```bash
 npx wrangler secret put TG_BOT_TOKEN
 npx wrangler secret put TG_WEBHOOK_SECRET
+# 仅在启用邀请制时设置：
 npx wrangler secret put INVITE_CODE
 ```
 
-后两项是可选的。建议使用随机值；可以用下面的命令生成：
+`TG_BOT_TOKEN` 和 `TG_WEBHOOK_SECRET` 是必填项；`INVITE_CODE` 可选。建议使用随机值；可以用下面的命令生成：
 
 ```bash
 openssl rand -hex 24   # 可用于 TG_WEBHOOK_SECRET
 openssl rand -hex 16   # 可用于 INVITE_CODE
 ```
 
-Telegram 要求 `secret_token` 只能包含 `A-Z`、`a-z`、`0-9`、`_` 和 `-`，十六进制值符合要求。不需要邀请制时不要设置 `INVITE_CODE`；不需要 Secret 头校验时不要设置 `TG_WEBHOOK_SECRET`，但不建议在公网部署中关闭该校验。
+Telegram 要求 `secret_token` 只能包含 `A-Z`、`a-z`、`0-9`、`_` 和 `-`，十六进制值符合要求。`TG_WEBHOOK_SECRET` 必须配置；未配置时 `/webhook` 会返回 `500`。不需要邀请制时不要设置 `INVITE_CODE`。如需使用 `/command@BotUsername` 后缀，在 `wrangler.toml` 的 `[vars]` 中设置 `TG_BOT_USERNAME = "你的 Bot 用户名"`；未配置时会忽略所有带后缀的命令，避免把发给其他 Bot 的命令当成自己的命令处理。
 
 ### 5. 检查并部署
 
@@ -173,7 +183,7 @@ curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/setWebhook" \
   --data-urlencode 'allowed_updates=["message"]'
 ```
 
-如果部署时没有配置 `TG_WEBHOOK_SECRET`，删除命令中的 `secret_token` 参数。
+`TG_WEBHOOK_SECRET` 必须已在 Worker 中配置，且必须与这里的 `secret_token` 完全一致；未匹配的 Webhook 请求会返回 `401`。
 
 检查 Telegram 侧收到的 Webhook 状态：
 
@@ -193,13 +203,13 @@ curl -fsS -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/setMyCommands" \
 在 Bot 私聊中发送 `/start`。配置了 `INVITE_CODE` 时发送 `/start <邀请码>`。Bot 会回复当前 Token 和完整推送 URL。
 
 - `/start`：首次使用时创建 Token；同一会话再次调用会返回已有 Token。
-- `/reset`：生成新 Token，删除旧 Token，并回复新地址。
+- `/reset`：为已绑定会话生成新 Token 并撤销旧 Token，回复新地址；未绑定会话不会通过 `/reset` 创建绑定，需要先执行 `/start`。
 - `/token`：查看当前 Token 和推送 URL。
-- `/help`：查看纯文本、JSON 和管道的 `curl` 示例。
+- `/help`：查看纯文本、JSON 和管道的 `curl` 示例，使用 `<TOKEN>` 占位符，不显示真实 Token。
 
-私聊、普通群组和超级群组都受支持。命令可以带 `@BotUsername` 后缀，例如 `/token@my_push_bot`。不是上述四个命令的消息、频道消息和缺失文本的 Update 会直接返回 `200 OK` 并被忽略。
+私聊、普通群组和超级群组都受支持。命令可以带 `@BotUsername` 后缀，例如 `/token@my_push_bot`，但需要配置 `TG_BOT_USERNAME`；后缀不匹配或未配置 `TG_BOT_USERNAME` 时会被忽略。不是上述四个命令的消息、频道消息和缺失文本的 Update 会直接返回 `200 OK` 并被忽略。命令超限时返回 `200 OK` 和 `{ok: true, throttled: true}`，不调用 Telegram。
 
-一个会话同一时间只保留一个有效 Token。群聊中的 Token 对群成员可见；如需一对一隔离，请使用私聊。
+一个会话同一时间只保留一个有效 Token。群聊中的 Token 对群成员可见，任何成员都能执行 `/token` 或 `/reset`；如需一对一隔离，请使用私聊。
 
 ## Agent 与 Shell 脚本调用
 
@@ -211,6 +221,8 @@ export TG_PUSH_TOKEN='<TOKEN>'
 ```
 
 推送 URL 和 Token 都是能力凭证，应按 Secret 管理，不要提交到代码仓库或写进公共日志。
+
+URL 路径中的 Token 和 GET 查询参数里的消息正文可能进入代理、浏览器历史、访问日志或 Cloudflare Logs/Logpush；脚本应优先使用 `POST /send` + Bearer Token + 请求体，不要把 Token 写进日志或命令历史。如果启用 Cloudflare Workers Logs、Logpush 或全链路 tracing，也应确认不会记录 `/send/<token>` 以及包含 Bot Token 的 Telegram API 请求 URL。
 
 ### 纯文本
 
@@ -278,6 +290,8 @@ tail -n 200 /var/log/my-agent.log | curl -fsS -X POST "$TG_PUSH_URL" \
 
 ### GET 查询参数
 
+`GET` 仅适合简单调试：它会产生发送副作用，并把 Token 和消息正文放在 URL 中。
+
 ```bash
 curl -fsS --get "$TG_PUSH_URL" \
   --data-urlencode 'title=同步完成' \
@@ -318,15 +332,18 @@ cat application.log | curl -fsS -X POST "$TG_BASE_URL/send" \
 
 - `400`：JSON/查询参数非法，或消息正文为空
 - `401`：推送 Token 缺失或不存在
-- `429`：当前 Token 已达到每分钟 30 次限额；响应头包含 `Retry-After: 60`
 - `405`：路由不支持该 HTTP 方法
+- `413`：`/send` 或 `/webhook` 的请求体超过 128 KiB
 - `415`：POST 使用了 `text/plain`、`application/json` 之外的内容类型
-- `500`：`/send` 被调用时 Worker 没有配置 `TG_BOT_TOKEN`；Webhook 命令仍会返回 `200` 避免 Telegram 重复投递，并把回复失败写入 Worker 日志
+- `429`：当前 Token 达到每 60 秒 30 次限额，或当前 IP 的 `/send` 前置请求达到每 60 秒 120 次限额；响应头包含 `Retry-After: 60`
+- `500`：`/send` 被调用时 Worker 没有配置 `TG_BOT_TOKEN`，或 `/webhook` 被调用时没有配置 `TG_WEBHOOK_SECRET`；Webhook 命令的 Telegram 回复失败仍会返回 `200` 避免重复投递，并把回复失败写入 Worker 日志
 - `502`：Telegram Bot API 拒绝了消息，响应包含失败的 `chunk` 和已发送的 `chunks_sent`
 
-限流按通过鉴权的 Token 独立计数，无效 Token 的 `401` 请求不会消耗任何额度。额度在读取消息正文之前扣除，因此携带有效 Token 的空消息、错误参数或随后 Telegram 拒绝的请求也会计入每分钟 30 次。`/webhook` 命令不占用推送额度。
+所有 `/send` 请求在鉴权前先按 `CF-Connecting-IP`（缺失时使用 `unknown`）计入每 IP 每分钟 120 次的前置限额；通过后，有效 Token 再按 Token 独立计入每 60 秒 30 次限额。无效 Token 的 `401` 不消耗 Token 额度，但会计入 IP 前置限额。推送额度在读取消息正文之前扣除，因此携带有效 Token 的空消息、错误参数、超大正文或随后 Telegram 拒绝的请求也会计入限额。`/webhook` 命令不占用推送 Token 额度，但按用户（缺失时按会话）独立使用 `RATE_LIMITER` 的每 60 秒 30 次额度。
 
-Cloudflare Rate Limiting API 是最终一致的反滥用限流器，计数在运行实例间异步同步；极端并发突发或跨地域访问时，短暂超过 30 次属于平台的设计边界。
+Cloudflare Rate Limiting API 是最终一致的反滥用限流器，计数默认按 Cloudflare 位置异步同步；极端并发突发或跨地域访问时，短暂超过限额属于平台的设计边界。Worker 内限流本身无法阻止大量无效请求消耗 Worker 请求调用次数，公开部署还应结合 Cloudflare 套餐配额与自定义域名上的 WAF Rate Limiting 规则。
+
+`/send` 与 `/webhook` 的请求体上限均为 128 KiB（128 × 1024 字节），超限返回 `413`；`/send` 会在截断到 12000 字符之前拒绝过大请求体。
 
 Telegram 单条消息上限是 4096 字符。Worker 按 Unicode 码点把标题、分隔空行和正文合在一起，以每条最多 4000 字符连续发送，最多发送 3 条。总长度超过 12000 字符时，保留能容纳截断提示的前缀，并在第三条末尾追加 `…（内容过长，已截断）`；成功响应中的 `truncated` 为 `true`。
 
@@ -340,8 +357,9 @@ src/
 ├── handlers/
 │   ├── webhook.ts        # Telegram 命令处理
 │   └── send.ts           # 参数解析、鉴权、发送与降级
+├── body.ts               # 带字节上限的请求体读取
 ├── kv.ts                 # Token 生成与 KV 双向映射
-├── rate-limit.ts         # 每 Token 限流封装与默认参数
+├── rate-limit.ts         # Token、IP 与 Webhook 命令限流封装
 ├── telegram.ts           # Telegram Bot API 客户端
 ├── messages.ts           # 标题格式化、分段与截断
 ├── http.ts               # JSON 响应辅助函数
@@ -352,4 +370,4 @@ test/
 └── send.test.ts
 ```
 
-Cloudflare KV 是最终一致存储，跨地域写入和删除可能短暂延迟生效。`/reset` 会从 KV 删除旧 Token；部署在多个地域时，请按 Token 凭证的生命周期理解这一传播延迟。
+Cloudflare KV 是最终一致存储，跨地域写入和删除可能短暂延迟生效。`/reset` 会先撤销旧 Token，再写入新 Token；如果中途写入失败，`/token` 或 `/start` 会修复不完整的映射。删除传播仍可能在多个地域延迟生效，旧 Token 不会在全球所有位置瞬时失效。需要严格瞬时撤销时，应使用 Durable Object 或强一致存储。

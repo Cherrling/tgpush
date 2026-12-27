@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { MAX_REQUEST_BODY_BYTES } from "../src/body";
 import { CHUNK_LIMIT, TRUNCATION_NOTICE } from "../src/messages";
+import { sendRequestRateLimitKey } from "../src/rate-limit";
 import {
   createTestContext,
   dispatch,
@@ -154,7 +156,7 @@ describe("message push API", () => {
   });
 
   it("rejects an unknown token before calling Telegram", async () => {
-    const { env, rateLimiter } = await seededContext();
+    const { env, rateLimiter, requestRateLimiter } = await seededContext();
     const calls = mockTelegram();
 
     const response = await dispatch(
@@ -171,6 +173,81 @@ describe("message push API", () => {
     expect(await response.json()).toMatchObject({ ok: false });
     expect(calls).toHaveLength(0);
     expect(rateLimiter.calls).toHaveLength(0);
+    expect(requestRateLimiter.calls).toHaveLength(1);
+  });
+
+  it("rejects /send requests after the per-IP pre-auth limit", async () => {
+    const { env, requestRateLimiter } = await seededContext();
+    const calls = mockTelegram();
+    requestRateLimiter.counts.set(
+      sendRequestRateLimitKey("203.0.113.10"),
+      120,
+    );
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+          "cf-connecting-ip": "203.0.113.10",
+        },
+        body: "hello",
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("60");
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "Rate limit exceeded: maximum 120 requests per minute per IP",
+      retry_after: 60,
+      limit: 120,
+      period: 60,
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects oversized POST bodies with 413", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "text/plain" },
+        body: "a".repeat(MAX_REQUEST_BODY_BYTES + 1),
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "Request body is too large",
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects unsupported Content-Type with 415", async () => {
+    const { env } = await seededContext();
+    const calls = mockTelegram();
+
+    const response = await dispatch(
+      new Request(`https://push.example/send/${TOKEN}`, {
+        method: "POST",
+        headers: { "content-type": "application/xml" },
+        body: "<message>hello</message>",
+      }),
+      env,
+    );
+
+    expect(response.status).toBe(415);
+    expect(await response.json()).toEqual({
+      ok: false,
+      error: "Unsupported Content-Type 'application/xml'; use text/plain or application/json",
+    });
+    expect(calls).toHaveLength(0);
   });
 
   it("allows 30 calls per token per minute and rejects the 31st with HTTP 429", async () => {

@@ -41,6 +41,22 @@ async function createUniqueToken(kv: KVNamespace): Promise<string> {
   throw new Error("Unable to generate a unique token");
 }
 
+async function deleteKeyWithRetry(
+  kv: KVNamespace,
+  key: string,
+): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await kv.delete(key);
+      return;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
 export async function bindChat(
   kv: KVNamespace,
   chatId: number,
@@ -48,13 +64,23 @@ export async function bindChat(
 ): Promise<string> {
   const token = await createUniqueToken(kv);
 
-  // Write both sides before removing the old token so a partially failed
-  // rotation does not immediately invalidate the existing binding.
-  await kv.put(tokenKey(token), String(chatId));
-  await kv.put(chatKey(chatId), token);
-
+  // Revoke the previous token first so a failed later write cannot leave both
+  // the old and replacement tokens valid. If a write fails after this point,
+  // the chat mapping is dangling and /token or /start repairs it.
   if (previousToken && previousToken !== token) {
-    await kv.delete(tokenKey(previousToken));
+    await deleteKeyWithRetry(kv, tokenKey(previousToken));
+  }
+
+  try {
+    await kv.put(tokenKey(token), String(chatId));
+    await kv.put(chatKey(chatId), token);
+  } catch (error) {
+    try {
+      await deleteKeyWithRetry(kv, tokenKey(token));
+    } catch {
+      // Preserve the original write error.
+    }
+    throw error;
   }
 
   return token;

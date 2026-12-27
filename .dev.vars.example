@@ -2,3 +2,5 @@
 TG_BOT_TOKEN=123456:replace-with-your-real-token
 TG_WEBHOOK_SECRET=replace-with-a-webhook-secret
 INVITE_CODE=replace-with-an-invite-code
+# Optional: needed for /command@BotUsername syntax.
+# TG_BOT_USERNAME=your_bot_username

@@ -1,10 +1,15 @@
+import { readRequestBody } from "../body";
 import { jsonResponse } from "../http";
 import { getChatForToken } from "../kv";
 import { prepareMessages } from "../messages";
 import {
+  consumeRateLimit,
   consumeTokenRateLimit,
   DEFAULT_RATE_LIMIT,
   DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
+  DEFAULT_REQUEST_RATE_LIMIT,
+  DEFAULT_REQUEST_RATE_LIMIT_PERIOD_SECONDS,
+  sendRequestRateLimitKey,
 } from "../rate-limit";
 import { sendTelegramMessage } from "../telegram";
 import type { Env, MessageInput, ParseMode } from "../types";
@@ -13,6 +18,22 @@ const PARSE_MODES: readonly ParseMode[] = ["MarkdownV2", "Markdown", "HTML"];
 
 function invalidInput(error: string): Response {
   return jsonResponse({ ok: false, error }, 400);
+}
+
+function rateLimitResponse(limit: number, period: number, error: string): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      error,
+      retry_after: period,
+      limit,
+      period,
+    },
+    429,
+    {
+      "retry-after": String(period),
+    },
+  );
 }
 
 function parseParseMode(value: unknown): ParseMode | undefined | null {
@@ -103,25 +124,47 @@ function parseGetMessage(url: URL): MessageInput | string {
   return input;
 }
 
-async function parsePostMessage(request: Request): Promise<MessageInput | string> {
+type PostParseResult =
+  | { ok: true; input: MessageInput }
+  | { ok: false; status: 400 | 413 | 415; error: string };
+
+async function parsePostMessage(request: Request): Promise<PostParseResult> {
   const contentType = request.headers.get("content-type");
   const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
 
-  if (mediaType === "" || mediaType === "text/plain") {
-    return { text: await request.text() };
+  if (
+    mediaType !== "" &&
+    mediaType !== "text/plain" &&
+    mediaType !== "application/json"
+  ) {
+    return {
+      ok: false,
+      status: 415,
+      error: `Unsupported Content-Type '${mediaType}'; use text/plain or application/json`,
+    };
   }
 
-  if (mediaType !== "application/json") {
-    return `Unsupported Content-Type '${mediaType}'; use text/plain or application/json`;
+  const body = await readRequestBody(request);
+  if (!body.ok) {
+    return { ok: false, status: 413, error: "Request body is too large" };
+  }
+
+  if (mediaType === "" || mediaType === "text/plain") {
+    return { ok: true, input: { text: body.text } };
   }
 
   let value: unknown;
   try {
-    value = await request.json();
+    value = JSON.parse(body.text);
   } catch {
-    return "Request body is not valid JSON";
+    return { ok: false, status: 400, error: "Request body is not valid JSON" };
   }
-  return parseJsonMessage(value);
+
+  const parsed = parseJsonMessage(value);
+  if (typeof parsed === "string") {
+    return { ok: false, status: 400, error: parsed };
+  }
+  return { ok: true, input: parsed };
 }
 
 function getBearerToken(request: Request): string | null {
@@ -155,6 +198,20 @@ export async function handleSend(
     );
   }
 
+  const clientIp =
+    request.headers.get("cf-connecting-ip")?.trim() || "unknown";
+  const requestLimit = await consumeRateLimit(
+    env.REQUEST_RATE_LIMITER,
+    sendRequestRateLimitKey(clientIp),
+  );
+  if (!requestLimit.allowed) {
+    return rateLimitResponse(
+      DEFAULT_REQUEST_RATE_LIMIT,
+      DEFAULT_REQUEST_RATE_LIMIT_PERIOD_SECONDS,
+      `Rate limit exceeded: maximum ${DEFAULT_REQUEST_RATE_LIMIT} requests per minute per IP`,
+    );
+  }
+
   const token = pathToken || getBearerToken(request);
   if (!token) {
     return unauthorized("Missing push token");
@@ -167,38 +224,26 @@ export async function handleSend(
 
   const rateLimit = await consumeTokenRateLimit(env.RATE_LIMITER, token);
   if (!rateLimit.allowed) {
-    return jsonResponse(
-      {
-        ok: false,
-        error: `Rate limit exceeded: maximum ${DEFAULT_RATE_LIMIT} requests per minute per token`,
-        retry_after: DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
-        limit: DEFAULT_RATE_LIMIT,
-        period: DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
-      },
-      429,
-      {
-        "retry-after": String(DEFAULT_RATE_LIMIT_PERIOD_SECONDS),
-      },
+    return rateLimitResponse(
+      DEFAULT_RATE_LIMIT,
+      DEFAULT_RATE_LIMIT_PERIOD_SECONDS,
+      `Rate limit exceeded: maximum ${DEFAULT_RATE_LIMIT} requests per minute per token`,
     );
   }
 
-  let input: MessageInput | string;
+  let input: MessageInput;
   if (request.method === "GET") {
-    input = parseGetMessage(new URL(request.url));
-  } else {
-    input = await parsePostMessage(request);
-  }
-
-  if (typeof input === "string") {
-    const isUnsupportedType = input.startsWith("Unsupported Content-Type");
-    const response = invalidInput(input);
-    if (isUnsupportedType) {
-      return new Response(response.body, {
-        status: 415,
-        headers: response.headers,
-      });
+    const parsed = parseGetMessage(new URL(request.url));
+    if (typeof parsed === "string") {
+      return invalidInput(parsed);
     }
-    return response;
+    input = parsed;
+  } else {
+    const parsed = await parsePostMessage(request);
+    if (!parsed.ok) {
+      return jsonResponse({ ok: false, error: parsed.error }, parsed.status);
+    }
+    input = parsed.input;
   }
 
   if (input.text.trim().length === 0) {

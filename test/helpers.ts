@@ -1,7 +1,10 @@
 import { vi } from "vitest";
 
 import worker from "../src/index";
+import { DEFAULT_REQUEST_RATE_LIMIT } from "../src/rate-limit";
 import type { Env } from "../src/types";
+
+export const TEST_WEBHOOK_SECRET = "TEST_WEBHOOK_SECRET";
 
 export class MemoryKV {
   readonly values = new Map<string, string>();
@@ -27,6 +30,7 @@ export interface TestContext {
   env: Env;
   kv: MemoryKV;
   rateLimiter: MemoryRateLimiter;
+  requestRateLimiter: MemoryRateLimiter;
 }
 
 export class MemoryRateLimiter {
@@ -49,22 +53,29 @@ export class MemoryRateLimiter {
 export function createTestContext(options: {
   botToken?: string;
   inviteCode?: string;
-  webhookSecret?: string;
+  webhookSecret?: string | null;
+  botUsername?: string;
 } = {}): TestContext {
   const kv = new MemoryKV();
   const rateLimiter = new MemoryRateLimiter();
+  const requestRateLimiter = new MemoryRateLimiter();
+  requestRateLimiter.limitValue = DEFAULT_REQUEST_RATE_LIMIT;
   const env: Env = {
     TG_KV: kv as unknown as KVNamespace,
     RATE_LIMITER: rateLimiter as unknown as RateLimit,
+    REQUEST_RATE_LIMITER: requestRateLimiter as unknown as RateLimit,
     TG_BOT_TOKEN: options.botToken ?? "TEST_BOT_TOKEN",
   };
   if (options.inviteCode !== undefined) {
     env.INVITE_CODE = options.inviteCode;
   }
-  if (options.webhookSecret !== undefined) {
-    env.TG_WEBHOOK_SECRET = options.webhookSecret;
+  if (options.webhookSecret !== null) {
+    env.TG_WEBHOOK_SECRET = options.webhookSecret ?? TEST_WEBHOOK_SECRET;
   }
-  return { env, kv, rateLimiter };
+  if (options.botUsername !== undefined) {
+    env.TG_BOT_USERNAME = options.botUsername;
+  }
+  return { env, kv, rateLimiter, requestRateLimiter };
 }
 
 export async function dispatch(request: Request, env: Env): Promise<Response> {
@@ -123,10 +134,10 @@ export function mockTelegram(
 
 export function webhookRequest(
   update: Record<string, unknown>,
-  secret?: string,
+  secret: string | null = TEST_WEBHOOK_SECRET,
 ): Request {
   const headers = new Headers({ "content-type": "application/json" });
-  if (secret !== undefined) {
+  if (secret !== null) {
     headers.set("x-telegram-bot-api-secret-token", secret);
   }
   return new Request("https://push.example/webhook", {
@@ -140,11 +151,13 @@ export function commandUpdate(
   chatId: number,
   text: string,
   chatType = "private",
+  fromId?: number,
 ): Record<string, unknown> {
   return {
     update_id: 1,
     message: {
       message_id: 1,
+      from: { id: fromId ?? chatId },
       chat: { id: chatId, type: chatType },
       text,
     },

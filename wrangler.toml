@@ -13,16 +13,28 @@ id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 # Optional preview namespace for `wrangler dev --remote`:
 # preview_id = "REPLACE_WITH_YOUR_PREVIEW_KV_NAMESPACE_ID"
 
-# Per-token rate limiting. Cloudflare provides this binding automatically; no
-# external resource needs to be created. The limit is 30 calls per 60 seconds.
-# namespace_id must be a unique positive integer string within your account.
+# Per-token push rate limiting and per-user/chat webhook command limiting.
+# Cloudflare provides these bindings automatically; no external resource needs
+# to be created. RATE_LIMITER allows 30 calls per 60 seconds per key.
+# namespace_id values must be unique within your account.
 # Supported periods are 10 and 60 seconds.
 [[ratelimits]]
 name = "RATE_LIMITER"
 namespace_id = "1001"
 simple = { limit = 30, period = 60 }
 
+# Pre-authentication per-IP cap for /send requests. Protects KV reads from
+# invalid-token floods. Cloudflare provides this binding automatically.
+[[ratelimits]]
+name = "REQUEST_RATE_LIMITER"
+namespace_id = "1002"
+simple = { limit = 120, period = 60 }
+
 # Put sensitive values in Cloudflare Secrets, never in this file:
-#   TG_BOT_TOKEN
-#   TG_WEBHOOK_SECRET  (optional; strongly recommended)
+#   TG_BOT_TOKEN       (required)
+#   TG_WEBHOOK_SECRET  (required)
 #   INVITE_CODE        (optional; enables invite-only binding)
+#
+# Optional non-secret setting for commands with @BotUsername suffix:
+# [vars]
+# TG_BOT_USERNAME = "your_bot_username"
