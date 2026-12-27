@@ -1,3 +1,6 @@
+# Copy this file to wrangler.toml for local development and deployment.
+# wrangler.toml is gitignored so real resource IDs are never committed.
+
 # Cloudflare Worker entry point and deployment settings.
 name = "tgpush"
 main = "src/index.ts"

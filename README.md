@@ -31,6 +31,7 @@ Token 使用 Web Crypto 生成，是 16 字节随机数的 32 位小写十六进
 ```bash
 npm install
 cp .dev.vars.example .dev.vars
+cp wrangler.toml.example wrangler.toml
 ```
 
 在 `.dev.vars` 中填入本地测试配置。`TG_BOT_TOKEN` 必须填写 BotFather 发给你的真实 Bot Token；不需要的可选功能应删除对应的一行（`TG_BOT_TOKEN` 与 `TG_WEBHOOK_SECRET` 必须保留）：
@@ -43,7 +44,7 @@ INVITE_CODE=replace-with-an-invite-code
 # TG_BOT_USERNAME=my_push_bot
 ```
 
-`.dev.vars` 已被 `.gitignore` 忽略，只用于本地开发，不会随 Worker 部署。`TG_BOT_TOKEN` 和 `TG_WEBHOOK_SECRET` 必须配置；未配置 `TG_WEBHOOK_SECRET` 时 `/webhook` 返回 `500` 并拒绝处理。未配置 `INVITE_CODE` 时，任何人都能在自己的会话里执行 `/start`；要启用 `/command@BotUsername` 写法，需要配置 `TG_BOT_USERNAME`，未配置时会忽略带后缀的命令。
+`.dev.vars` 和 `wrangler.toml` 已被 `.gitignore` 忽略，只用于本地开发和部署，不会随仓库提交。`TG_BOT_TOKEN` 和 `TG_WEBHOOK_SECRET` 必须配置；未配置 `TG_WEBHOOK_SECRET` 时 `/webhook` 返回 `500` 并拒绝处理。未配置 `INVITE_CODE` 时，任何人都能在自己的会话里执行 `/start`；要启用 `/command@BotUsername` 写法，需要配置 `TG_BOT_USERNAME`，未配置时会忽略带后缀的命令。
 
 启动本地 Worker：
 
@@ -94,11 +95,17 @@ npx wrangler whoami
 
 ### 2. 创建 KV Namespace
 
+先从模板生成本地配置（真实资源 ID 不提交到仓库）：
+
+```bash
+cp wrangler.toml.example wrangler.toml
+```
+
 ```bash
 npx wrangler kv namespace create TG_KV
 ```
 
-命令会输出一个 namespace `id`。把 [wrangler.toml](./wrangler.toml) 中的 `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` 替换成该值，同时保留 `binding = "TG_KV"`：
+命令会输出一个 namespace `id`。把本地 `wrangler.toml` 中的 `REPLACE_WITH_YOUR_KV_NAMESPACE_ID` 替换成该值，同时保留 `binding = "TG_KV"`：
 
 ```toml
 [[kv_namespaces]]
@@ -118,7 +125,7 @@ preview_id = "实际的 preview namespace id"
 
 ### 3. 配置 Rate Limiting binding
 
-Cloudflare 的 Rate Limiting binding 不需要提前创建外部资源，[wrangler.toml](./wrangler.toml) 已包含：
+Cloudflare 的 Rate Limiting binding 不需要提前创建外部资源，[wrangler.toml.example](./wrangler.toml.example) 已包含：
 
 ```toml
 [[ratelimits]]
